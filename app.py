@@ -10,11 +10,12 @@ from google.genai import types
 
 client = genai.Client()
 
-st.set_page_config(page_title="Sem 4 Study RAG", page_icon="📚", layout="centered")
-st.title("📚 Sem 4 Study Assistant")
+st.set_page_config(page_title="Personal Study RAG", page_icon="📚", layout="centered")
+st.title("📚 Personal Study Assistant")
 
-INDEX_FILE = "sem4_index.pkl"
-SUBJECTS = ["ADC", "CA", "DAA", "DBMS", "SPOS", "TOC"]
+INDEX_FILE = "study_index.pkl"
+SUBJECTS = sorted([d for d in os.listdir("courses") if os.path.isdir(os.path.join("courses", d))])
+
 
 # 1. Index all PDFs across the 6 folders (tracks whether each page has images/diagrams)
 @st.cache_resource
