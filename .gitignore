@@ -1,4 +1,5 @@
 index_cache/
+data/
 __pycache__/
 *.pyc
 .venv/
