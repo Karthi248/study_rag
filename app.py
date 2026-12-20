@@ -2,22 +2,21 @@ import os
 import glob
 import time
 import pickle
-import fitz  # PyMuPDF: fast text + extracts actual PDF page images/diagrams
+import fitz  # PyMuPDF
 import numpy as np
 import streamlit as st
 from google import genai
 from google.genai import types
 
-client = genai.Client()
+client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", "").strip())
 
 st.set_page_config(page_title="Personal Study RAG", page_icon="📚", layout="centered")
 st.title("📚 Personal Study Assistant")
 
-INDEX_FILE = "study_index.pkl"
+INDEX_FILE = "sem4_index.pkl"
 SUBJECTS = sorted([d for d in os.listdir("courses") if os.path.isdir(os.path.join("courses", d))])
 
-
-# 1. Index all PDFs across the 6 folders (tracks whether each page has images/diagrams)
+# 1. Index all PDFs across the 6 folders with automatic Free-Tier rate-limit handling
 @st.cache_resource
 def get_index():
     if os.path.exists(INDEX_FILE):
@@ -37,8 +36,9 @@ def get_index():
             text = page.get_text("text") or ""
             has_images = len(page.get_images()) > 0 or len(page.get_drawings()) > 15
 
-            for i in range(0, len(text), 800):
-                snippet = text[i:i+800].strip()
+            # 1500-char chunks cut total API requests nearly in half while keeping full context
+            for i in range(0, len(text), 1500):
+                snippet = text[i:i+1500].strip()
                 if len(snippet) > 40:
                     records.append({
                         "subject": subject,
@@ -52,29 +52,31 @@ def get_index():
 
     all_vectors = []
     texts = [r["text"] for r in records]
-    for i in range(0, len(texts), 100):
-        res = client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=texts[i:i+100]
-        )
-        all_vectors.extend([e.values for e in res.embeddings])
-        time.sleep(1)
+    batch_size = 50  # 50 chunks per batch stays safely under 100 requests/min limit
+
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i+batch_size]
+        while True:
+            try:
+                res = client.models.embed_content(
+                    model="gemini-embedding-001",
+                    contents=batch
+                )
+                all_vectors.extend([e.values for e in res.embeddings])
+                time.sleep(35)  # Safe pacing for Free Tier (max 100 items/min)
+                break
+            except Exception as e:
+                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                    time.sleep(20)  # Wait out the rate limit automatically and retry
+                else:
+                    raise e
 
     data = (records, np.array(all_vectors))
     with open(INDEX_FILE, "wb") as f:
         pickle.dump(data, f)
     return data
 
-# Helper to render the exact PDF page as a crisp PNG image when diagrams exist
-def render_pdf_page(pdf_path, page_num):
-    doc = fitz.open(pdf_path)
-    page = doc[page_num - 1]
-    pix = page.get_pixmap(dpi=150)
-    img_bytes = pix.tobytes("png")
-    doc.close()
-    return img_bytes
-
-with st.spinner("Loading your 6 subjects (first startup takes ~1-2 mins)..."):
+with st.spinner("Indexing your 6 subjects (takes ~2-3 mins on first load to stay within free API limits)..."):
     records, vectors = get_index()
 
 # 2. Separate Chat Session & History per Subject
@@ -85,7 +87,6 @@ if "histories" not in st.session_state:
 if "active_subject" not in st.session_state:
     st.session_state.active_subject = SUBJECTS[0]
 
-# Top Subject Selector Bar
 col1, col2 = st.columns([3, 1])
 with col1:
     selected_subject = st.selectbox(
@@ -102,7 +103,6 @@ with col2:
             del st.session_state.chats[selected_subject]
         st.rerun()
 
-# Track matched diagram pages for the current turn
 if "turn_images" not in st.session_state:
     st.session_state.turn_images = []
 
@@ -121,10 +121,9 @@ def search_subject_notes(query: str) -> str:
     ).embeddings[0].values
 
     scores = np.dot(vectors[valid_indices], q_vec)
-    top_local = np.argsort(scores)[-6:][::-1]
+    top_local = np.argsort(scores)[-5:][::-1]
     top_global = valid_indices[top_local]
 
-    # Collect unique pages that contain diagrams/images (max 2 pages per answer so UI stays clean)
     seen_pages = set()
     for idx in top_global:
         rec = records[idx]
@@ -139,6 +138,14 @@ def search_subject_notes(query: str) -> str:
 
     return "\n---\n".join(records[i]["text"] for i in top_global)
 
+def render_pdf_page(pdf_path, page_num):
+    doc = fitz.open(pdf_path)
+    page = doc[page_num - 1]
+    pix = page.get_pixmap(dpi=150)
+    img_bytes = pix.tobytes("png")
+    doc.close()
+    return img_bytes
+
 system_prompt = """
 You are a strict fourth-semester engineering study assistant.
 1. ALWAYS call `search_subject_notes` before answering.
@@ -149,7 +156,6 @@ You are a strict fourth-semester engineering study assistant.
 6. If something is not in the notes, say clearly that it is not covered in the uploaded PDFs.
 """
 
-# Create an isolated Gemini chat instance per subject
 if selected_subject not in st.session_state.chats:
     st.session_state.chats[selected_subject] = client.chats.create(
         model="gemini-2.5-flash",
