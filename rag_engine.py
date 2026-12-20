@@ -283,33 +283,151 @@ class IndexStore:
 
 
 # --------------------------------------------------------------------------
-# Page images (only for pages that really contain a picture / diagram)
+# Figures: crop ONLY the diagram / picture, never the whole page
 # --------------------------------------------------------------------------
-def _has_visual(page):
-    area = page.rect.width * page.rect.height
-    if area <= 0:
-        return False
+_STOP = {
+    "is", "are", "of", "in", "to", "an", "the", "and", "or", "for", "on", "at", "by",
+    "it", "its", "as", "be", "do", "does", "what", "how", "why", "when", "which", "with",
+    "from", "this", "that", "give", "write", "show", "explain", "define", "describe",
+    "draw", "diagram", "figure", "fig", "about", "me", "my", "please", "tell",
+    "difference", "between", "derive", "note", "short", "brief", "can", "you",
+}
+_CAPTION = re.compile(r"^\s*(fig\.?|figure)\b", re.I)
+
+
+def query_terms(text):
+    return {t for t in re.findall(r"[a-z0-9]{2,}", text.lower()) if t not in _STOP}
+
+
+def _inter(a, b, tol=0.0):
+    return not (a[2] + tol < b[0] or b[2] + tol < a[0] or a[3] + tol < b[1] or b[3] + tol < a[1])
+
+
+def _union(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _area(a):
+    return max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+
+
+def merge_boxes(boxes, tol):
+    """Repeatedly merge boxes that touch or are within `tol` points of each other."""
+    boxes = [tuple(b) for b in boxes]
+    changed = True
+    while changed:
+        changed, out = False, []
+        while boxes:
+            a = boxes.pop()
+            i = 0
+            while i < len(boxes):
+                if _inter(a, boxes[i], tol):
+                    a = _union(a, boxes.pop(i))
+                    changed = True
+                    i = 0
+                else:
+                    i += 1
+            out.append(a)
+        boxes = out
+    return boxes
+
+
+def find_figures(page):
+    """Return [{'box': (x0,y0,x1,y1), 'text': str, 'caption': str}] for pictures/diagrams."""
+    W, H = page.rect.width, page.rect.height
+    A = W * H
+    if A <= 0:
+        return []
+    regions = []
+
+    # 1) embedded pictures (also catches formulas stored as images)
     try:
         for info in page.get_image_info():
-            r = fitz.Rect(info["bbox"])
-            if r.width * r.height >= 0.08 * area:   # ignore logos / icons
-                return True
+            b = tuple(info["bbox"])
+            w, h, a = b[2] - b[0], b[3] - b[1], _area(b)
+            if w < 50 or h < 18 or a < 0.008 * A or a > 0.9 * A:
+                continue
+            if a < 0.05 * A and (b[3] < 0.10 * H or b[1] > 0.90 * H):
+                continue  # logo in header/footer
+            regions.append(b)
     except Exception:
         pass
+
+    # 2) vector drawings (state diagrams, circuits, block diagrams, graphs)
     try:
-        return len(page.get_drawings()) >= 40       # vector diagrams / circuits
+        drawings = page.get_drawings()
     except Exception:
-        return False
+        drawings = []
+    if 0 < len(drawings) <= 1500:
+        boxes = []
+        for d in drawings:
+            r = d.get("rect")
+            if r is None:
+                continue
+            b = (r.x0, r.y0, r.x1, r.y1)
+            w, h = b[2] - b[0], b[3] - b[1]
+            if w > 0.9 * W or (w > 0.6 * W and h < 4) or (h > 0.6 * H and w < 4):
+                continue  # page borders, rules, banners
+            if w * h > 0.85 * A:
+                continue
+            boxes.append(b)
+        for m in merge_boxes(boxes, 12):
+            if (m[2] - m[0]) >= 60 and (m[3] - m[1]) >= 30 and _area(m) >= 0.01 * A:
+                regions.append(m)
+
+    regions = merge_boxes(regions, 6)
+
+    try:
+        blocks = [
+            (b[0], b[1], b[2], b[3], b[4].strip())
+            for b in page.get_text("blocks")
+            if b[6] == 0 and b[4].strip()
+        ]
+    except Exception:
+        blocks = []
+
+    figs = []
+    for r in regions:
+        box = r
+        for tb in blocks:  # short labels sitting on the diagram
+            if len(tb[4]) <= 90 and _inter(box, tb[:4], 0):
+                box = _union(box, tb[:4])
+        caption = ""
+        for tb in blocks:  # "Fig 3.2 ..." caption just below or above
+            if not _CAPTION.match(tb[4]):
+                continue
+            overlap_x = min(box[2], tb[2]) - max(box[0], tb[0])
+            below = 0 <= tb[1] - box[3] <= 45
+            above = 0 <= box[1] - tb[3] <= 30
+            if overlap_x > 0 and (below or above):
+                caption = " ".join(tb[4].split())
+                box = _union(box, tb[:4])
+                break
+        box = (max(0, box[0] - 6), max(0, box[1] - 6), min(W, box[2] + 6), min(H, box[3] + 6))
+        inside = " ".join(tb[4] for tb in blocks if _inter(box, tb[:4], 0))
+        figs.append({"box": box, "text": inside, "caption": caption})
+    return figs
 
 
-def render_visual_page(pdf_path, page_no, zoom=1.6):
-    """PNG bytes of the page if it has a real picture/diagram, else None."""
+def extract_figures(pdf_path, page_no, terms, max_figs=2, zoom=2.0):
+    """Cropped PNGs of the figures on one page that best match the question terms.
+    Returns [{'png': bytes, 'caption': str}] - an empty list if the page has no figure."""
     try:
         with fitz.open(pdf_path) as doc:
             page = doc[page_no - 1]
-            if not _has_visual(page):
-                return None
-            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-            return pix.tobytes("png")
+            figs = find_figures(page)
+            if not figs:
+                return []
+            for f in figs:
+                f["overlap"] = len(query_terms(f["text"] + " " + f["caption"]) & set(terms))
+            figs.sort(key=lambda f: (-f["overlap"], -_area(f["box"])))
+            chosen = [f for f in figs if f["overlap"] > 0][:max_figs] or figs[:1]
+            out = []
+            for f in chosen:
+                pix = page.get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(*f["box"]), alpha=False
+                )
+                out.append({"png": pix.tobytes("png"), "caption": f["caption"]})
+            return out
     except Exception:
-        return None
+        return []

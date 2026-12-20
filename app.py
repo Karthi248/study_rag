@@ -1,6 +1,9 @@
+import hmac
 import inspect
+import json
 import os
 import re
+import threading
 import time
 
 import streamlit as st
@@ -68,6 +71,11 @@ footer, .stAppDeployButton, [data-testid="stDecoration"] {display: none !importa
 .dots span:nth-child(2) {animation-delay:.2s;} .dots span:nth-child(3) {animation-delay:.4s;}
 @keyframes blink {0%,80%,100%{opacity:.25} 40%{opacity:1}}
 
+/* header row stays on ONE line on phones (title left, buttons right) */
+.st-key-header [data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; align-items: center; gap: .4rem;}
+.st-key-header [data-testid="stColumn"] {min-width: 0 !important; width: auto !important; flex: 0 0 auto !important;}
+.st-key-header [data-testid="stColumn"]:first-child {flex: 1 1 0 !important;}
+
 @media (max-width: 640px) {
     .block-container {padding-left: .8rem; padding-right: .8rem;}
     .app-title {font-size: 1.4rem;}
@@ -94,9 +102,43 @@ def get_client():
     return genai.Client(api_key=key) if key else None
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
-def render_visual(path, page_no):
-    return rag.render_visual_page(path, page_no)
+@st.cache_data(show_spinner=False, max_entries=48)
+def get_figs(path, page_no, terms):
+    return rag.extract_figures(path, page_no, set(terms))
+
+
+# ---- saved chats + settings (survive refresh / closing the browser) ----
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(rag.BASE_DIR, "data"))
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+_save_lock = threading.Lock()
+SETTING_KEYS = {"allow_general": False, "show_figs": True, "debug": False}
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state():
+    try:
+        hist_all = {k: v[-80:] for k, v in st.session_state["hist"].items()}
+        data = {
+            "hist": hist_all,
+            "settings": {k: st.session_state.get(k, d) for k, d in SETTING_KEYS.items()},
+            "subject": st.session_state.get("subject"),
+        }
+        with _save_lock:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass  # saving is best-effort; never break the app
 
 
 store = get_store()
@@ -104,6 +146,17 @@ client = get_client()
 
 if client is None:
     st.error("GEMINI_API_KEY is missing. Add it in Render → Environment, then redeploy.")
+    st.stop()
+
+APP_PASSWORD = os.environ.get("APP_PASSWORD")
+if APP_PASSWORD and not st.session_state.get("authed"):
+    st.markdown("### 🔒 Study Buddy")
+    pw = st.text_input("Password", type="password")
+    if pw and hmac.compare_digest(pw, APP_PASSWORD):
+        st.session_state["authed"] = True
+        st.rerun()
+    elif pw:
+        st.error("Wrong password")
     st.stop()
 
 subjects = rag.list_subjects()
@@ -115,7 +168,13 @@ if not subjects:
 # State
 # --------------------------------------------------------------------------
 ss = st.session_state
-ss.setdefault("hist", {})
+if "loaded" not in ss:
+    _saved = load_state()
+    ss["hist"] = _saved.get("hist", {}) if isinstance(_saved.get("hist"), dict) else {}
+    for _k, _d in SETTING_KEYS.items():
+        ss[_k] = bool(_saved.get("settings", {}).get(_k, _d))
+    ss["subject"] = _saved.get("subject")
+    ss["loaded"] = True
 ss.setdefault("rec_n", 0)
 if ss.get("subject") not in subjects:
     ss["subject"] = subjects[0]
@@ -129,6 +188,7 @@ def _on_subject_change():
         ss["subject_pills"] = ss["subject"]
     else:
         ss["subject"] = ss["subject_pills"]
+    save_state()
 
 
 # --------------------------------------------------------------------------
@@ -136,18 +196,20 @@ def _on_subject_change():
 # --------------------------------------------------------------------------
 supports_audio_in_chat = "accept_audio" in inspect.signature(st.chat_input).parameters
 
-head_l, head_r = st.columns([5, 1], vertical_alignment="center")
-with head_l:
-    st.markdown('<p class="app-title">📚 Study Buddy</p>', unsafe_allow_html=True)
-    st.markdown('<p class="app-sub">Answers only from your own notes</p>', unsafe_allow_html=True)
-
 voice_clip = None
-if not supports_audio_in_chat:
-    with head_r:
-        with st.popover("🎤", help="Ask by voice"):
-            voice_clip = st.audio_input(
-                "Record your question", key=f"rec_{ss['rec_n']}", label_visibility="collapsed"
-            )
+with st.container(key="header"):
+    cols = st.columns([6, 1] if supports_audio_in_chat else [6, 1, 1])
+    with cols[0]:
+        st.markdown('<p class="app-title">📚 Study Buddy</p>', unsafe_allow_html=True)
+        st.markdown('<p class="app-sub">Answers only from your own notes</p>', unsafe_allow_html=True)
+    with cols[1]:
+        settings_box = st.popover("⚙️", help="Settings")
+    if not supports_audio_in_chat:
+        with cols[2]:
+            with st.popover("🎤", help="Ask by voice"):
+                voice_clip = st.audio_input(
+                    "Record your question", key=f"rec_{ss['rec_n']}", label_visibility="collapsed"
+                )
 
 st.pills(
     "Subject",
@@ -160,34 +222,26 @@ st.pills(
 subject = ss["subject"]
 hist = ss["hist"].setdefault(subject, [])
 
-# --------------------------------------------------------------------------
-# Sidebar: settings + index info
-# --------------------------------------------------------------------------
-with st.sidebar:
-    st.subheader("⚙️ Settings")
-    allow_general = st.toggle(
-        "Use general knowledge if notes don't cover it", value=False, key="allow_general"
-    )
-    show_visuals = st.toggle("Show diagrams from notes", value=True, key="show_visuals")
-    debug = st.toggle("Show retrieved passages", value=False, key="debug")
+with settings_box:
+    st.toggle("Use general knowledge if notes don't cover it", key="allow_general", on_change=save_state)
+    st.toggle("Show figures & diagrams from notes", key="show_figs", on_change=save_state)
+    st.toggle("Show retrieved passages (for checking)", key="debug", on_change=save_state)
     if st.button("🗑️ Clear this chat"):
         ss["hist"][subject] = []
+        save_state()
         st.rerun()
-    st.divider()
+    if st.button("🗑️ Clear all chats"):
+        ss["hist"] = {}
+        save_state()
+        st.rerun()
     peek = store.peek(subject)
     if peek is not None:
-        s = peek.stats
-        st.caption(f"**{subject}**: {s['pdfs']} PDFs · {s['pages']} pages · {s['chunks']} passages")
-        if s["empty_pages"]:
-            with st.expander("⚠️ Pages with no readable text"):
-                st.caption("These look scanned (images only), so they can't be searched:")
-                for name, n in s["empty_pages"].items():
-                    st.write(f"- {name}: {n} pages")
-        for err in s["errors"]:
-            st.caption(f"❌ {err}")
-    else:
-        st.caption(f"{subject}: preparing index…")
-    st.caption(f"Model: `{MODEL}`")
+        st.caption(f"{subject}: {peek.stats['pdfs']} PDFs · {peek.stats['pages']} pages")
+    st.caption(f"Model: {MODEL}")
+
+allow_general = ss["allow_general"]
+show_figs = ss["show_figs"]
+debug = ss["debug"]
 
 
 # --------------------------------------------------------------------------
@@ -236,21 +290,51 @@ Each user message contains NOTES (passages from the student's own PDFs) followed
 
 RULES
 1. Answer ONLY from the NOTES. Never invent facts, formulas or numbers.
-2. Cite every fact like [PDF Name | Page N], using the exact PDF name and page from the passage header.
-3. If the NOTES only partly cover the question, answer the covered part and say clearly what is missing.
-4. If the NOTES do not cover it at all, say so in one sentence and name the closest topics you did find.
+2. Cite facts like [PDF Name | Page N], using the exact PDF name and page from the passage header.
+3. If the NOTES only partly cover the question, answer the covered part and say what is missing.
+4. If the NOTES do not cover it at all, say so in one sentence and name the closest topics found.
 5. For follow-up questions, use the earlier conversation for context.
 
+TEXT FIRST
+- Give definitions, formulas, steps, comparisons and tables as TEXT, never as an image.
+- When the notes contain a definition, quote it (cleaned up) in a "> " quote block.
+- Formulas in LaTeX: $inline$ and $$display$$. Never use \\( \\) or \\[ \\].
+- A tiny diagram that fits in a few characters may be an ASCII diagram in a code block.
+
+FIGURES (only when text cannot do the job)
+- If the answer truly needs a figure that cannot be written (state diagram, circuit, waveform,
+  block diagram, graph) OR a formula that is missing/garbled in the NOTES text, put this tag on
+  its own line where the figure belongs:  [[FIGURE: PDF Name | Page N]]
+- Use the exact PDF name and page from the passage header. At most 2 tags.
+- Never add a tag for something you can fully write as text. Never describe a figure you cannot see.
+
 STYLE (the student reads on a phone)
-- Start with a 1-2 line direct answer or definition, then explain in short paragraphs or bullets.
-- Math in LaTeX: $inline$ and $$display$$. Never use \\( \\) or \\[ \\].
-- Use a short ASCII diagram in a code block when it clearly helps.
-- For "explain/derive/compare" questions, end with "**Key points**" (3-4 bullets).
+- Start with a 1-2 line direct answer, then short paragraphs or bullets.
+- For "explain / derive / compare" questions, end with "**Key points**" (3-4 bullets).
 - Reply in the language of the question."""
 
 SYSTEM_GENERAL_EXTRA = """
 EXCEPTION: if the NOTES do not cover something, you may add a final section titled
 "**Outside your notes**" with a short general-knowledge answer. Never mix it into the cited part."""
+
+FIG_TAG = re.compile(r"\[\[\s*FIGURE\s*:\s*([^\]|]+?)\s*\|\s*(?:[Pp]ages?\.?\s*)?(\d+)\s*\]\]")
+PARTIAL_TAG = re.compile(r"\[\[[^\]]*$")
+DIAGRAM_ASK = re.compile(r"diagram|figure|\bfig\b|draw|circuit|waveform|sketch|picture|image|block", re.I)
+
+
+def strip_tags_live(t):
+    return PARTIAL_TAG.sub("", FIG_TAG.sub("", t))
+
+
+def match_hit(name, page, hits):
+    name = re.sub(r"\.pdf$", "", name.strip(), flags=re.I).lower()
+    for h in hits:
+        if h["page"] == page and h["pdf"].lower() == name:
+            return h
+    for h in hits:
+        if h["page"] == page and (name in h["pdf"].lower() or h["pdf"].lower() in name):
+            return h
+    return None
 
 
 def transcribe(audio_bytes):
@@ -287,19 +371,9 @@ def stream_answer(system, contents):
 
 def extract_citations(answer, hits):
     """Citations the model wrote that really match a retrieved passage."""
-    valid = {}
-    for h in hits:
-        valid[(h["pdf"].lower(), h["page"])] = h
     found, seen = [], set()
     for name, page in re.findall(r"\[([^\[\]|]+?)\s*\|\s*(?:[Pp]ages?\.?\s*)?(\d+)", answer):
-        name = re.sub(r"\.pdf$", "", name.strip(), flags=re.I).lower()
-        page = int(page)
-        hit = valid.get((name, page))
-        if hit is None:
-            for (n, p), h in valid.items():
-                if p == page and (name in n or n in name):
-                    hit = h
-                    break
+        hit = match_hit(name, int(page), hits)
         if hit and (hit["pdf"], hit["page"]) not in seen:
             seen.add((hit["pdf"], hit["page"]))
             found.append({"pdf": hit["pdf"], "page": hit["page"], "path": hit["path"]})
@@ -307,19 +381,26 @@ def extract_citations(answer, hits):
 
 
 def show_extras(entry):
-    for v in entry.get("visuals", []):
-        png = render_visual(v["path"], v["page"])
-        if png:
-            show_image(png, f"{v['pdf']} · page {v['page']}")
+    if show_figs and entry.get("figs"):
+        shown = 0
+        terms = tuple(sorted(entry.get("terms", [])))
+        for f in entry["figs"]:
+            if shown >= 3 or not os.path.exists(f["path"]):
+                continue
+            for img in get_figs(f["path"], f["page"], terms):
+                if shown >= 3:
+                    break
+                show_image(img["png"], img["caption"] or f"{f['pdf']} · page {f['page']}")
+                shown += 1
     if entry.get("cites"):
         with st.expander("📚 Sources"):
             for c in entry["cites"]:
                 st.markdown(f"- **{c['pdf']}**, page {c['page']}")
-    if entry.get("debug"):
+    if debug and entry.get("debug"):
         with st.expander("🔬 Retrieved passages"):
             for h in entry["debug"]:
                 st.markdown(f"**{h['pdf']} · p.{h['page']}** · score {h['score']}")
-                st.caption(h["text"][:300] + ("…" if len(h["text"]) > 300 else ""))
+                st.caption(h["text"])
 
 
 def parse_chat_value(val):
@@ -372,6 +453,7 @@ def run_turn(question):
                 )
                 st.markdown(msg)
                 hist.append({"role": "assistant", "content": msg})
+                save_state()
                 return
 
         notes = "\n\n---\n\n".join(
@@ -395,11 +477,11 @@ def run_turn(question):
         try:
             for piece in stream_answer(system, contents):
                 acc += piece
-                box.markdown(acc + " ▌")
+                box.markdown(strip_tags_live(acc) + " ▌")
         except Exception as e:
             err = friendly_error(e)
             if acc:
-                box.markdown(fix_latex(acc))
+                box.markdown(fix_latex(strip_tags_live(acc)))
             else:
                 box.empty()
             st.error(err)
@@ -408,26 +490,37 @@ def run_turn(question):
                 return
             acc += f"\n\n_(Answer interrupted: {err})_"
 
-        final = fix_latex(acc).strip()
+        tags = FIG_TAG.findall(acc)
+        final = fix_latex(FIG_TAG.sub("", acc)).strip()
         box.markdown(final)
 
         cites = extract_citations(final, hits)
-        visuals = []
-        if show_visuals:
-            for c in cites:
-                if len(visuals) >= 3:
-                    break
-                if render_visual(c["path"], c["page"]):
-                    visuals.append(c)
+        figs, seen = [], set()
+        for name, page in tags:
+            h = match_hit(name, int(page), hits)
+            if h and (h["pdf"], h["page"]) not in seen:
+                seen.add((h["pdf"], h["page"]))
+                figs.append({"pdf": h["pdf"], "page": h["page"], "path": h["path"]})
+        if not figs and DIAGRAM_ASK.search(question):  # student explicitly asked for a diagram
+            figs = [dict(c) for c in cites[:2]]
         entry = {
             "role": "assistant",
             "content": final,
             "cites": cites,
-            "visuals": visuals,
-            "debug": [{k: h[k] for k in ("pdf", "page", "score", "text")} for h in hits] if debug else None,
+            "figs": figs[:2],
+            "terms": sorted(rag.query_terms(question)),
+            "debug": [
+                {"pdf": h["pdf"], "page": h["page"], "score": h["score"], "text": h["text"][:300]}
+                for h in hits
+            ],
         }
         hist.append(entry)
-        show_extras(entry)
+        save_state()
+        if figs and show_figs:
+            with st.spinner("Cropping the figure…"):
+                show_extras(entry)
+        else:
+            show_extras(entry)
 
 
 # --------------------------------------------------------------------------
