@@ -24,7 +24,7 @@ for sub in SUBJECTS:
 if "active_subject" not in st.session_state or st.session_state.active_subject not in SUBJECTS:
     st.session_state.active_subject = SUBJECTS[0]
 
-# Left Sidebar Navigation
+# Left Sidebar
 with st.sidebar:
     st.header("📚 Subjects")
     selected_subject = st.radio(
@@ -45,8 +45,18 @@ with st.sidebar:
 
 st.title(f"📖 {selected_subject}")
 
-# Instant Local TF-IDF Indexer (0.5 seconds total, ZERO API rate limits!)
-@st.cache_resource(show_spinner="Reading PDFs...")
+# Render Saved History IMMEDIATELY so the screen is never blank
+for msg in st.session_state[f"hist_{selected_subject}"]:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+        for img in msg.get("images", []):
+            st.image(img["bytes"], caption=img["caption"], use_container_width=True)
+
+# Render Bottom Chat Box IMMEDIATELY before loading anything
+prompt = st.chat_input(f"Ask a topic or question in {selected_subject}...")
+
+# Ultra-Fast PDF Text Reader (No heavy get_drawings() call!)
+@st.cache_resource(show_spinner=False)
 def get_subject_index(subject: str):
     records = []
     for pdf_path in sorted(glob.glob(f"courses/{subject}/**/*.pdf", recursive=True)):
@@ -55,7 +65,7 @@ def get_subject_index(subject: str):
         for page_num in range(len(doc)):
             page = doc[page_num]
             text = page.get_text("text") or ""
-            has_diagram = len(page.get_images()) > 0 or len(page.get_drawings()) > 8
+            has_images = len(page.get_images()) > 0
 
             for i in range(0, len(text), 2000):
                 snippet = text[i:i+2000].strip()
@@ -64,7 +74,7 @@ def get_subject_index(subject: str):
                         "pdf_path": pdf_path,
                         "filename": filename,
                         "page": page_num + 1,
-                        "has_diagram": has_diagram,
+                        "has_images": has_images,
                         "text": f"[{subject} | {filename} | Page {page_num + 1}]\n{snippet}"
                     })
         doc.close()
@@ -76,8 +86,6 @@ def get_subject_index(subject: str):
     matrix = vectorizer.fit_transform([r["text"] for r in records])
     return records, vectorizer, matrix
 
-records, vectorizer, matrix = get_subject_index(selected_subject)
-
 @st.cache_data(show_spinner=False)
 def render_pdf_page(pdf_path: str, page_num: int) -> bytes:
     doc = fitz.open(pdf_path)
@@ -87,34 +95,40 @@ def render_pdf_page(pdf_path: str, page_num: int) -> bytes:
     doc.close()
     return img_bytes
 
-current_turn_pages = []
+if prompt:
+    st.session_state[f"hist_{selected_subject}"].append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
 
-def search_subject_notes(query: str) -> str:
-    """Search ONLY the currently selected subject's PDFs for topics, formulas, diagrams, and definitions."""
-    if not records or vectorizer is None:
-        return f"No PDFs found in {selected_subject}."
+    records, vectorizer, matrix = get_subject_index(selected_subject)
+    current_turn_pages = []
 
-    q_vec = vectorizer.transform([query])
-    scores = cosine_similarity(q_vec, matrix).flatten()
-    top_idx = scores.argsort()[-5:][::-1]
+    def search_subject_notes(query: str) -> str:
+        """Search ONLY the currently selected subject's PDFs for topics, formulas, diagrams, and definitions."""
+        if not records or vectorizer is None:
+            return f"No PDFs found in {selected_subject}."
 
-    seen_pages = {(p["pdf_path"], p["page"]) for p in current_turn_pages}
-    for idx in top_idx:
-        if scores[idx] <= 0:
-            continue
-        rec = records[idx]
-        page_key = (rec["pdf_path"], rec["page"])
-        if rec["has_diagram"] and page_key not in seen_pages and len(current_turn_pages) < 2:
-            seen_pages.add(page_key)
-            current_turn_pages.append({
-                "caption": f"{rec['filename']} — Page {rec['page']}",
-                "pdf_path": rec["pdf_path"],
-                "page": rec["page"]
-            })
+        q_vec = vectorizer.transform([query])
+        scores = cosine_similarity(q_vec, matrix).flatten()
+        top_idx = scores.argsort()[-5:][::-1]
 
-    return "\n---\n".join(records[i]["text"] for i in top_idx)
+        seen_pages = {(p["pdf_path"], p["page"]) for p in current_turn_pages}
+        for idx in top_idx:
+            if scores[idx] <= 0:
+                continue
+            rec = records[idx]
+            page_key = (rec["pdf_path"], rec["page"])
+            if rec["has_images"] and page_key not in seen_pages and len(current_turn_pages) < 2:
+                seen_pages.add(page_key)
+                current_turn_pages.append({
+                    "caption": f"{rec['filename']} — Page {rec['page']}",
+                    "pdf_path": rec["pdf_path"],
+                    "page": rec["page"]
+                })
 
-system_prompt = """
+        return "\n---\n".join(records[i]["text"] for i in top_idx)
+
+    system_prompt = """
 You are a helpful fourth-semester engineering personal study assistant.
 1. ALWAYS call `search_subject_notes` before answering any question or topic.
 2. Base your answer and definitions strictly on the retrieved course books/notes (citing [PDF Name | Page]), and add a clear, brief intuition or step-by-step example when helpful.
@@ -124,30 +138,16 @@ You are a helpful fourth-semester engineering personal study assistant.
 6. If a topic is missing from the notes, state clearly that it is not covered in the uploaded PDFs.
 """
 
-if f"chat_{selected_subject}" not in st.session_state:
-    st.session_state[f"chat_{selected_subject}"] = client.chats.create(
-        model="gemini-2.5-flash",
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            tools=[search_subject_notes],
-            temperature=0.2,
+    if f"chat_{selected_subject}" not in st.session_state:
+        st.session_state[f"chat_{selected_subject}"] = client.chats.create(
+            model="gemini-2.5-flash",
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                tools=[search_subject_notes],
+                temperature=0.2,
+            )
         )
-    )
 
-# Render Active Subject's Saved History & Diagrams
-for msg in st.session_state[f"hist_{selected_subject}"]:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        for img in msg.get("images", []):
-            st.image(img["bytes"], caption=img["caption"], use_container_width=True)
-
-# Always-Visible Bottom Chat Input Bar
-if prompt := st.chat_input(f"Ask a topic or question in {selected_subject}..."):
-    st.session_state[f"hist_{selected_subject}"].append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    current_turn_pages.clear()
     with st.chat_message("assistant"):
         with st.spinner(f"Searching {selected_subject} books..."):
             response = st.session_state[f"chat_{selected_subject}"].send_message(prompt)
