@@ -54,7 +54,7 @@ def get_index():
     texts = [r["text"] for r in records]
     for i in range(0, len(texts), 100):
         res = client.models.embed_content(
-            model="text-embedding-004",
+            model="gemini-embedding-001",
             contents=texts[i:i+100]
         )
         all_vectors.extend([e.values for e in res.embeddings])
@@ -116,7 +116,7 @@ def search_subject_notes(query: str) -> str:
         return f"No PDFs found in the {sub} folder."
 
     q_vec = client.models.embed_content(
-        model="text-embedding-004",
+        model="gemini-embedding-001",
         contents=query
     ).embeddings[0].values
 
