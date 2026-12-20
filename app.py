@@ -13,30 +13,26 @@ client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", "").strip())
 st.set_page_config(page_title="Personal Study RAG", page_icon="📚", layout="centered")
 st.title("📚 Personal Study Assistant")
 
-INDEX_FILE = "sem4_index.pkl"
 SUBJECTS = sorted([d for d in os.listdir("courses") if os.path.isdir(os.path.join("courses", d))])
 
-# 1. Index all PDFs across the 6 folders with automatic Free-Tier rate-limit handling
-@st.cache_resource
-def get_index():
-    if os.path.exists(INDEX_FILE):
-        with open(INDEX_FILE, "rb") as f:
+# 1. Index ONLY the selected subject on demand (opens in 1 second + shows live progress!)
+@st.cache_resource(show_spinner=False)
+def get_subject_index(subject):
+    index_file = f"index_{subject}.pkl"
+    if os.path.exists(index_file):
+        with open(index_file, "rb") as f:
             return pickle.load(f)
 
     records = []
-    for pdf_path in glob.glob("courses/**/*.pdf", recursive=True):
-        rel_path = os.path.relpath(pdf_path, "courses")
-        parts = rel_path.split(os.sep)
-        subject = parts[0] if len(parts) > 1 else "General"
+    pdf_files = glob.glob(f"courses/{subject}/**/*.pdf", recursive=True)
+    for pdf_path in pdf_files:
         filename = os.path.basename(pdf_path)
-
         doc = fitz.open(pdf_path)
         for page_num in range(len(doc)):
             page = doc[page_num]
             text = page.get_text("text") or ""
             has_images = len(page.get_images()) > 0 or len(page.get_drawings()) > 15
 
-            # 1500-char chunks cut total API requests nearly in half while keeping full context
             for i in range(0, len(text), 1500):
                 snippet = text[i:i+1500].strip()
                 if len(snippet) > 40:
@@ -50,11 +46,17 @@ def get_index():
                     })
         doc.close()
 
+    if not records:
+        return [], np.array([])
+
     all_vectors = []
     texts = [r["text"] for r in records]
-    batch_size = 50  # 50 chunks per batch stays safely under 100 requests/min limit
+    batch_size = 100
+    total_batches = (len(texts) + batch_size - 1) // batch_size
 
-    for i in range(0, len(texts), batch_size):
+    progress_bar = st.progress(0, text=f"Indexing {subject} (0/{total_batches} batches)...")
+
+    for b_idx, i in enumerate(range(0, len(texts), batch_size), start=1):
         batch = texts[i:i+batch_size]
         while True:
             try:
@@ -63,21 +65,21 @@ def get_index():
                     contents=batch
                 )
                 all_vectors.extend([e.values for e in res.embeddings])
-                time.sleep(35)  # Safe pacing for Free Tier (max 100 items/min)
+                progress_bar.progress(b_idx / total_batches, text=f"Indexing {subject} ({b_idx}/{total_batches} batches)...")
+                time.sleep(2)
                 break
             except Exception as e:
                 if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    time.sleep(20)  # Wait out the rate limit automatically and retry
+                    progress_bar.progress(b_idx / total_batches, text=f"Free tier cooldown for {subject}, resuming in 15s...")
+                    time.sleep(15)
                 else:
                     raise e
 
+    progress_bar.empty()
     data = (records, np.array(all_vectors))
-    with open(INDEX_FILE, "wb") as f:
+    with open(index_file, "wb") as f:
         pickle.dump(data, f)
     return data
-
-with st.spinner("Indexing your 6 subjects (takes ~2-3 mins on first load to stay within free API limits)..."):
-    records, vectors = get_index()
 
 # 2. Separate Chat Session & History per Subject
 if "chats" not in st.session_state:
@@ -103,29 +105,28 @@ with col2:
             del st.session_state.chats[selected_subject]
         st.rerun()
 
+# Loads ONLY the chosen subject (takes ~10-20s once, then instant!)
+records, vectors = get_subject_index(selected_subject)
+
 if "turn_images" not in st.session_state:
     st.session_state.turn_images = []
 
 # 3. Retrieval Tool locked strictly to the active subject
 def search_subject_notes(query: str) -> str:
     """Search ONLY the currently selected subject's PDFs for topics, formulas, diagrams, and definitions."""
-    sub = st.session_state.active_subject
-    valid_indices = np.array([i for i, r in enumerate(records) if r["subject"] == sub])
-
-    if len(valid_indices) == 0:
-        return f"No PDFs found in the {sub} folder."
+    if len(records) == 0:
+        return f"No PDFs found in the {selected_subject} folder."
 
     q_vec = client.models.embed_content(
         model="gemini-embedding-001",
         contents=query
     ).embeddings[0].values
 
-    scores = np.dot(vectors[valid_indices], q_vec)
-    top_local = np.argsort(scores)[-5:][::-1]
-    top_global = valid_indices[top_local]
+    scores = np.dot(vectors, q_vec)
+    top_idx = np.argsort(scores)[-5:][::-1]
 
     seen_pages = set()
-    for idx in top_global:
+    for idx in top_idx:
         rec = records[idx]
         page_key = (rec["pdf_path"], rec["page"])
         if rec["has_images"] and page_key not in seen_pages and len(seen_pages) < 2:
@@ -136,7 +137,7 @@ def search_subject_notes(query: str) -> str:
                 "page": rec["page"]
             })
 
-    return "\n---\n".join(records[i]["text"] for i in top_global)
+    return "\n---\n".join(records[i]["text"] for i in top_idx)
 
 def render_pdf_page(pdf_path, page_num):
     doc = fitz.open(pdf_path)
@@ -166,7 +167,7 @@ if selected_subject not in st.session_state.chats:
         )
     )
 
-st.caption(f"Currently in **{selected_subject}** chat (isolated history & PDFs)")
+st.caption(f"Currently in **{selected_subject}** chat ({len(records)} chunks indexed)")
 
 # 4. Render ONLY the active subject's chat history & saved PDF page images
 for msg in st.session_state.histories[selected_subject]:
