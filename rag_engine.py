@@ -4,6 +4,8 @@ rag_engine.py - indexing + retrieval for the study RAG app.
 No Streamlit calls in here, so it is safe to use from a background thread
 and from build_index.py (run at Render build time).
 """
+import functools
+import math
 import os
 import re
 import threading
@@ -11,15 +13,16 @@ import threading
 import fitz  # PyMuPDF
 import joblib
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 COURSES_DIR = os.path.join(BASE_DIR, "courses")
 CACHE_DIR = os.path.join(BASE_DIR, "index_cache")
 
-INDEX_VERSION = 3
-CHUNK_CHARS = 1100   # smaller chunks = more precise retrieval
-OVERLAP = 200        # overlap so sentences are not cut off between chunks
+INDEX_VERSION = 4
+CHUNK_CHARS = 1100   # small chunks are used to RANK pages precisely
+OVERLAP = 200
+MAX_PAGE_CHARS = 6000
 
 _LEADING_WORDS = re.compile(
     r"^(what is|what are|what do you mean by|define|explain|describe|derive|"
@@ -60,6 +63,59 @@ def _signature(subject):
 
 
 # --------------------------------------------------------------------------
+# Text analysis: lower-case, stop words out, light stemming, "8" == "eight"
+# (module-level functions so the saved index can be pickled)
+# --------------------------------------------------------------------------
+_NUM_WORDS = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen", "twenty",
+]
+_W2N = {w: i for i, w in enumerate(_NUM_WORDS)}
+_SUFFIXES = (
+    "ations", "ation", "ators", "ator", "ating", "ated", "ates", "ate", "ings", "ions",
+    "ion", "ing", "ers", "er", "ors", "or", "ies", "ied", "ed", "es", "ly", "s", "e", "y",
+)
+
+
+@functools.lru_cache(maxsize=200000)
+def _stem(w):
+    if len(w) <= 3:
+        return w
+    for suf in _SUFFIXES:
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            if suf == "s" and w.endswith("ss"):
+                continue
+            return w[: -len(suf)]
+    return w
+
+
+def _base(text):
+    """Searchable tokens of a text (stems, numbers normalised to digits)."""
+    out = []
+    for t in re.findall(r"[a-z0-9]+", text.lower()):
+        if t.isdigit():
+            out.append(t)
+        elif t in _W2N:
+            out.append(str(_W2N[t]))
+        elif t in ENGLISH_STOP_WORDS:
+            continue
+        else:
+            out.append(_stem(t))
+    return out
+
+
+def analyze(text):
+    return _base(text)
+
+
+def topic_phrase(question):
+    """'What is amplitude modulation?' -> ('amplitude modulation', ['amplitud', 'modul'])"""
+    p = _LEADING_WORDS.sub("", question.strip().lower()).strip(" ?.!:,")
+    return p, _base(p)
+
+
+# --------------------------------------------------------------------------
 # Chunking
 # --------------------------------------------------------------------------
 def _chunk_text(text):
@@ -93,82 +149,112 @@ class SubjectIndex:
     def __init__(self, subject, payload):
         self.subject = subject
         self.sig = payload["sig"]
-        self.pdf_names = payload["pdf_names"]      # display names (no .pdf)
-        self.pdf_files = payload["pdf_files"]      # file names
-        self.chunks = payload["chunks"]            # (pdf_i, page, text)
+        self.pdf_names = payload["pdf_names"]
+        self.pdf_files = payload["pdf_files"]
+        self.chunks = payload["chunks"]        # (pdf_i, page, text) - used for ranking
+        self.pages = payload["pages"]          # (pdf_i, page) -> full page text
         self.vec = payload["vec"]
         self.mat = payload["mat"]
         self.stats = payload["stats"]
-        self._lower = None
 
     def pdf_path(self, pdf_i):
         return os.path.join(COURSES_DIR, self.subject, self.pdf_files[pdf_i])
 
-    def search(self, query, k=6, min_score=0.05):
-        """Return up to k best passages: dicts with pdf, page, text, score, path."""
+    def _page_dict(self, pi, pg, score, context):
+        return {
+            "pdf": self.pdf_names[pi],
+            "pdf_i": pi,
+            "page": pg,
+            "text": self.pages[(pi, pg)][:MAX_PAGE_CHARS],
+            "score": round(float(score), 3),
+            "path": self.pdf_path(pi),
+            "context": context,
+        }
+
+    def search_pages(self, queries, n_pages=5, min_score=0.05):
+        """
+        queries: [(text, weight), ...]. Chunks are used to RANK; what is returned is
+        WHOLE PAGES (plus the neighbouring page of the best hits), so lists and
+        multi-paragraph explanations are never cut in half.
+        """
         if self.mat is None or not self.chunks:
             return []
-        q = query.strip()
-        if not q:
+        sims = None
+        for text, w in queries:
+            text = (text or "").strip()
+            if not text:
+                continue
+            qv = self.vec.transform([text])
+            if qv.nnz == 0:
+                continue
+            s = (self.mat @ qv.T).toarray().ravel() * w
+            sims = s if sims is None else np.maximum(sims, s)
+        if sims is None or sims.size == 0 or float(sims.max()) <= 0:
             return []
-        qv = self.vec.transform([q])
-        if qv.nnz == 0:
-            return []
-        sims = (self.mat @ qv.T).toarray().ravel()
-        n = min(40, sims.size)
-        cand = np.argpartition(-sims, n - 1)[:n]
-        cand = cand[np.argsort(-sims[cand])]
 
-        # Re-rank: reward chunks that contain the exact topic phrase
-        phrase = _LEADING_WORDS.sub("", q.lower()).strip(" ?.!:")
-        use_phrase = 2 <= len(phrase) <= 60
-        scored = []
+        n = min(80, sims.size)
+        cand = np.argpartition(-sims, n - 1)[:n]
+
+        phrase_text, ptoks = topic_phrase(queries[0][0])
+        use_phrase = 1 <= len(ptoks) <= 5
+        pj = " " + " ".join(ptoks) + " " if use_phrase else ""
+
+        per_page = {}
         for ci in cand:
             s = float(sims[ci])
             if s <= 0:
                 continue
+            pi, pg, text = self.chunks[ci]
             if use_phrase:
-                low = self.chunks[ci][2].lower()
-                if phrase in low:
+                joined = " " + " ".join(_base(text)) + " "
+                if pj in joined:
                     s += 0.25
-                    if phrase in low[:160]:
+                    if pj in " " + " ".join(_base(text[:160])) + " ":
                         s += 0.10
-            scored.append((s, int(ci)))
-        scored.sort(reverse=True)
-        if not scored:
-            return []
+            per_page.setdefault((pi, pg), []).append(s)
 
-        best = scored[0][0]
-        floor = max(min_score, 0.30 * best)
-        picked, per_page = [], {}
-        for s, ci in scored:
-            if s < floor and picked:
-                break
-            if s < min_score:
-                break
-            pdf_i, page, text = self.chunks[ci]
-            key = (pdf_i, page)
-            if per_page.get(key, 0) >= 2:
-                continue
-            per_page[key] = per_page.get(key, 0) + 1
-            picked.append(
-                {
-                    "pdf": self.pdf_names[pdf_i],
-                    "page": page,
-                    "text": text,
-                    "score": round(s, 3),
-                    "path": self.pdf_path(pdf_i),
-                }
-            )
-            if len(picked) >= k:
-                break
-        return picked
+        ranked = []
+        for key, lst in per_page.items():
+            lst.sort(reverse=True)
+            score = lst[0] + 0.3 * (lst[1] if len(lst) > 1 else 0) + 0.1 * (lst[2] if len(lst) > 2 else 0)
+            ranked.append((score, key))
+        ranked.sort(reverse=True)
+        if not ranked or ranked[0][0] < min_score:
+            return []
+        best = ranked[0][0]
+        main = [(s, k) for s, k in ranked if s >= max(min_score, 0.35 * best)][:n_pages]
+
+        chosen = {k: (s, False) for s, k in main}
+        for rank, (s, (pi, pg)) in enumerate(main):
+            extra = []
+            if rank < 3:
+                extra.append((pi, pg + 1))   # lists / explanations continue on the next page
+            if rank == 0:
+                extra.append((pi, pg - 1))   # the heading is often on the page before
+            for k in extra:
+                if k in self.pages and k not in chosen and len(self.pages[k].strip()) > 40:
+                    chosen[k] = (s * 0.5, True)
+
+        pdf_best = {}
+        for (pi, _), (s, _) in chosen.items():
+            pdf_best[pi] = max(pdf_best.get(pi, 0), s)
+        keys = sorted(chosen, key=lambda k: (-pdf_best[k[0]], k[0], k[1]))
+        return [self._page_dict(pi, pg, *chosen[(pi, pg)]) for pi, pg in keys]
+
+    def coverage(self, question, pages):
+        """Does the topic phrase of the question literally appear in the retrieved pages?"""
+        phrase, toks = topic_phrase(question)
+        if not (1 <= len(toks) <= 5):
+            return "", None
+        pj = " " + " ".join(toks) + " "
+        found = [p for p in pages if pj in " " + " ".join(_base(p["text"])) + " "]
+        return phrase, found
 
 
 def build_index(subject):
     folder = os.path.join(COURSES_DIR, subject)
     pdf_paths = _pdfs(folder) if os.path.isdir(folder) else []
-    pdf_names, pdf_files, chunks = [], [], []
+    pdf_names, pdf_files, chunks, pages = [], [], [], {}
     stats = {"pdfs": 0, "pages": 0, "chunks": 0, "empty_pages": {}, "errors": []}
 
     for pi, path in enumerate(pdf_paths):
@@ -192,6 +278,9 @@ def build_index(subject):
                 if len(text.strip()) < 20:
                     empty += 1
                     continue
+                clean = re.sub(r"[ \t]+", " ", text)
+                clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+                pages[(pi, pno + 1)] = clean
                 for c in _chunk_text(text):
                     chunks.append((pi, pno + 1, c))
         if empty:
@@ -200,15 +289,8 @@ def build_index(subject):
     stats["chunks"] = len(chunks)
     vec, mat = None, None
     if chunks:
-        # file name is added to the searchable text, so "unit 3 modulation" matches
         texts = [f"{pdf_names[pi]} {t}" for pi, _, t in chunks]
-        vec = TfidfVectorizer(
-            stop_words="english",
-            ngram_range=(1, 2),
-            sublinear_tf=True,
-            token_pattern=r"(?u)\b\w[\w\-]*\b",
-            dtype=np.float32,
-        )
+        vec = TfidfVectorizer(analyzer=analyze, sublinear_tf=True, dtype=np.float32)
         mat = vec.fit_transform(texts).tocsr()
 
     return {
@@ -217,6 +299,7 @@ def build_index(subject):
         "pdf_names": pdf_names,
         "pdf_files": pdf_files,
         "chunks": chunks,
+        "pages": pages,
         "vec": vec,
         "mat": mat,
         "stats": stats,
@@ -285,18 +368,15 @@ class IndexStore:
 # --------------------------------------------------------------------------
 # Figures: crop ONLY the diagram / picture, never the whole page
 # --------------------------------------------------------------------------
-_STOP = {
-    "is", "are", "of", "in", "to", "an", "the", "and", "or", "for", "on", "at", "by",
-    "it", "its", "as", "be", "do", "does", "what", "how", "why", "when", "which", "with",
-    "from", "this", "that", "give", "write", "show", "explain", "define", "describe",
-    "draw", "diagram", "figure", "fig", "about", "me", "my", "please", "tell",
-    "difference", "between", "derive", "note", "short", "brief", "can", "you",
-}
 _CAPTION = re.compile(r"^\s*(fig\.?|figure)\b", re.I)
+_GENERIC = {_stem(w) for w in (
+    "draw", "diagram", "figure", "fig", "show", "explain", "define", "describe", "give",
+    "write", "tell", "difference", "derive", "note", "short", "brief", "please", "meaning",
+)}
 
 
 def query_terms(text):
-    return {t for t in re.findall(r"[a-z0-9]{2,}", text.lower()) if t not in _STOP}
+    return {t for t in _base(text) if t not in _GENERIC}
 
 
 def _inter(a, b, tol=0.0):
@@ -409,25 +489,39 @@ def find_figures(page):
     return figs
 
 
-def extract_figures(pdf_path, page_no, terms, max_figs=2, zoom=2.0):
-    """Cropped PNGs of the figures on one page that best match the question terms.
-    Returns [{'png': bytes, 'caption': str}] - an empty list if the page has no figure."""
+def pick_figures(pdf_path, page_no, terms, fallback=False, max_figs=2):
+    """
+    Figures on one page that match the question terms.
+    Returns [{'box': [x0,y0,x1,y1], 'caption': str, 'overlap': int}] (empty if none).
+    fallback=True: if nothing matches, return the largest figure on the page.
+    """
+    try:
+        with fitz.open(pdf_path) as doc:
+            figs = find_figures(doc[page_no - 1])
+        if not figs:
+            return []
+        terms = set(terms)
+        for f in figs:
+            f["overlap"] = len(query_terms(f["text"] + " " + f["caption"]) & terms)
+        need = max(1, math.ceil(0.5 * len(terms)))
+        figs.sort(key=lambda f: (-f["overlap"], -_area(f["box"])))
+        chosen = [f for f in figs if f["overlap"] >= need][:max_figs]
+        if not chosen and fallback:
+            chosen = [max(figs, key=lambda f: _area(f["box"]))]
+        return [
+            {"box": [round(x, 1) for x in f["box"]], "caption": f["caption"], "overlap": f["overlap"]}
+            for f in chosen
+        ]
+    except Exception:
+        return []
+
+
+def render_clip(pdf_path, page_no, box, zoom=2.0):
+    """PNG bytes of just the clipped region of a page."""
     try:
         with fitz.open(pdf_path) as doc:
             page = doc[page_no - 1]
-            figs = find_figures(page)
-            if not figs:
-                return []
-            for f in figs:
-                f["overlap"] = len(query_terms(f["text"] + " " + f["caption"]) & set(terms))
-            figs.sort(key=lambda f: (-f["overlap"], -_area(f["box"])))
-            chosen = [f for f in figs if f["overlap"] > 0][:max_figs] or figs[:1]
-            out = []
-            for f in chosen:
-                pix = page.get_pixmap(
-                    matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(*f["box"]), alpha=False
-                )
-                out.append({"png": pix.tobytes("png"), "caption": f["caption"]})
-            return out
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(*box), alpha=False)
+            return pix.tobytes("png")
     except Exception:
-        return []
+        return None

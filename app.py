@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import urllib.request
 
 import streamlit as st
 from google import genai
@@ -102,43 +103,102 @@ def get_client():
     return genai.Client(api_key=key) if key else None
 
 
+@st.cache_data(show_spinner=False, max_entries=96)
+def get_fig_descs(path, page_no, terms, fallback):
+    return rag.pick_figures(path, page_no, set(terms), fallback=fallback)
+
+
 @st.cache_data(show_spinner=False, max_entries=48)
-def get_figs(path, page_no, terms):
-    return rag.extract_figures(path, page_no, set(terms))
+def get_crop(path, page_no, box):
+    return rag.render_clip(path, page_no, box)
 
 
-# ---- saved chats + settings (survive refresh / closing the browser) ----
+# --------------------------------------------------------------------------
+# Saved chats + settings
+#   - If UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are set in Render, chats are
+#     stored online (permanent, survives Render sleeping and redeploys).
+#   - Otherwise they go to a file on the server, which Render's free plan erases.
+# --------------------------------------------------------------------------
+UP_URL = (os.environ.get("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
+UP_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or ""
+USE_CLOUD = bool(UP_URL and UP_TOKEN)
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(rag.BASE_DIR, "data"))
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
-_save_lock = threading.Lock()
-SETTING_KEYS = {"allow_general": False, "show_figs": True, "debug": False}
+SETTING_KEYS = {"allow_general": False, "show_figs": True, "debug": False, "smart_search": True}
+MAX_SAVED = 40
+K_SETTINGS = "studybuddy:settings"
 
 
-def load_state():
+def K_HIST(subject):
+    return f"studybuddy:hist:{subject}"
+
+
+def _up(cmd):
+    req = urllib.request.Request(
+        UP_URL,
+        data=json.dumps(cmd).encode("utf-8"),
+        headers={"Authorization": f"Bearer {UP_TOKEN}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=6) as r:
+        body = json.loads(r.read().decode("utf-8"))
+    if isinstance(body, dict) and body.get("error"):
+        raise RuntimeError(body["error"])
+    return body.get("result")
+
+
+def load_state(subjects):
+    """Returns (state_dict, backend) where backend is 'cloud' or 'file'."""
+    if USE_CLOUD:
+        try:
+            vals = _up(["MGET", K_SETTINGS] + [K_HIST(s) for s in subjects])
+            meta = json.loads(vals[0]) if vals[0] else {}
+            hist = {}
+            for s, v in zip(subjects, vals[1:]):
+                if v:
+                    hist[s] = json.loads(v)
+            return {"hist": hist, "settings": meta.get("settings", {}), "subject": meta.get("subject")}, "cloud"
+        except Exception:
+            pass
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            return data, "file"
     except Exception:
-        return {}
+        pass
+    return {}, ("cloud" if USE_CLOUD else "file")
 
 
-def save_state():
-    try:
-        hist_all = {k: v[-80:] for k, v in st.session_state["hist"].items()}
-        data = {
-            "hist": hist_all,
-            "settings": {k: st.session_state.get(k, d) for k, d in SETTING_KEYS.items()},
-            "subject": st.session_state.get("subject"),
-        }
-        with _save_lock:
+def save_state(all_subjects=False):
+    ss_ = st.session_state
+    subj = ss_.get("subject")
+    settings = {k: bool(ss_.get(k, d)) for k, d in SETTING_KEYS.items()}
+    targets = list(subjects) if all_subjects else ([subj] if subj else [])
+    ok = True
+    if USE_CLOUD:
+        try:
+            _up(["SET", K_SETTINGS, json.dumps({"settings": settings, "subject": subj})])
+            for s in targets:
+                data = ss_["hist"].get(s, [])[-MAX_SAVED:]
+                _up(["SET", K_HIST(s), json.dumps(data, ensure_ascii=False)])
+        except Exception:
+            ok = False
+    if not USE_CLOUD or not ok:
+        try:
+            data = {
+                "hist": {k: v[-MAX_SAVED:] for k, v in ss_["hist"].items()},
+                "settings": settings,
+                "subject": subj,
+            }
             os.makedirs(DATA_DIR, exist_ok=True)
             tmp = STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, STATE_FILE)
-    except Exception:
-        pass  # saving is best-effort; never break the app
+        except Exception:
+            ok = False if not USE_CLOUD else ok
+    ss_["save_ok"] = ok
 
 
 store = get_store()
@@ -169,11 +229,12 @@ if not subjects:
 # --------------------------------------------------------------------------
 ss = st.session_state
 if "loaded" not in ss:
-    _saved = load_state()
+    _saved, _backend = load_state(subjects)
     ss["hist"] = _saved.get("hist", {}) if isinstance(_saved.get("hist"), dict) else {}
     for _k, _d in SETTING_KEYS.items():
         ss[_k] = bool(_saved.get("settings", {}).get(_k, _d))
     ss["subject"] = _saved.get("subject")
+    ss["backend"] = _backend
     ss["loaded"] = True
 ss.setdefault("rec_n", 0)
 if ss.get("subject") not in subjects:
@@ -183,8 +244,7 @@ if ss.get("subject_pills") not in subjects:
 
 
 def _on_subject_change():
-    # pills can be un-selected by tapping twice; keep the old subject in that case
-    if ss.get("subject_pills") is None:
+    if ss.get("subject_pills") is None:  # tapping the active pill again un-selects it
         ss["subject_pills"] = ss["subject"]
     else:
         ss["subject"] = ss["subject_pills"]
@@ -192,7 +252,7 @@ def _on_subject_change():
 
 
 # --------------------------------------------------------------------------
-# Header + subject switcher (one tap, works great on phones)
+# Header + subject switcher
 # --------------------------------------------------------------------------
 supports_audio_in_chat = "accept_audio" in inspect.signature(st.chat_input).parameters
 
@@ -223,25 +283,33 @@ subject = ss["subject"]
 hist = ss["hist"].setdefault(subject, [])
 
 with settings_box:
-    st.toggle("Use general knowledge if notes don't cover it", key="allow_general", on_change=save_state)
+    st.toggle("Smart search (understands short forms & synonyms)", key="smart_search", on_change=save_state)
     st.toggle("Show figures & diagrams from notes", key="show_figs", on_change=save_state)
-    st.toggle("Show retrieved passages (for checking)", key="debug", on_change=save_state)
+    st.toggle("Use general knowledge if notes don't cover it", key="allow_general", on_change=save_state)
+    st.toggle("Show how the answer was found (for checking)", key="debug", on_change=save_state)
     if st.button("🗑️ Clear this chat"):
         ss["hist"][subject] = []
         save_state()
         st.rerun()
     if st.button("🗑️ Clear all chats"):
         ss["hist"] = {}
-        save_state()
+        save_state(all_subjects=True)
         st.rerun()
     peek = store.peek(subject)
     if peek is not None:
         st.caption(f"{subject}: {peek.stats['pdfs']} PDFs · {peek.stats['pages']} pages")
+    if ss.get("backend") == "cloud" and ss.get("save_ok", True):
+        st.caption("☁️ History is saved online")
+    elif ss.get("backend") == "cloud":
+        st.caption("⚠️ Couldn't reach the online history store just now")
+    else:
+        st.caption("⚠️ History is only on the server and is erased when Render sleeps or redeploys")
     st.caption(f"Model: {MODEL}")
 
 allow_general = ss["allow_general"]
 show_figs = ss["show_figs"]
 debug = ss["debug"]
+smart_search = ss["smart_search"]
 
 
 # --------------------------------------------------------------------------
@@ -276,37 +344,34 @@ def friendly_error(e):
     return f"Something went wrong ({type(e).__name__}). Please try again."
 
 
-def make_query(question, prior):
-    """Short follow-ups like 'explain more' borrow words from the previous question."""
-    if len(question.split()) < 7:
-        prev = [m["content"] for m in prior if m["role"] == "user"]
-        if prev:
-            return prev[-1] + " " + question
-    return question
-
-
 SYSTEM_STRICT = """You are a study assistant for the subject "{subject}".
-Each user message contains NOTES (passages from the student's own PDFs) followed by a QUESTION.
+Each user message has NOTES (whole pages from the student's own PDFs), a RETRIEVAL CHECK and a QUESTION.
+The student must be able to TRUST you, so accuracy matters more than sounding helpful.
 
 RULES
-1. Answer ONLY from the NOTES. Never invent facts, formulas or numbers.
-2. Cite facts like [PDF Name | Page N], using the exact PDF name and page from the passage header.
-3. If the NOTES only partly cover the question, answer the covered part and say what is missing.
-4. If the NOTES do not cover it at all, say so in one sentence and name the closest topics found.
-5. For follow-up questions, use the earlier conversation for context.
+1. Use ONLY the NOTES. Never invent or "fill in" facts, formulas, numbers or list items.
+2. First decide whether the NOTES really explain the topic that was asked.
+   - If they only mention it in passing, or explain a DIFFERENT but related topic, say so in the
+     first sentence (for example: "Your notes don't have a section on X; they cover Y.") and then
+     give only what the notes actually say. Never present a related topic as if it were the answer.
+   - If the RETRIEVAL CHECK says the phrase does not appear, be especially careful.
+3. Be COMPLETE: when asked for a list, steps, types, or "N things", collect ALL items from every
+   page given (a list can continue on the next page). If you find fewer than asked, say how many
+   you found and which are missing.
+4. Cite after each fact like [S1 | Page 12]: S-number and page come from the passage header.
+   Put citations after the sentence, never inside a quote block.
 
 TEXT FIRST
 - Give definitions, formulas, steps, comparisons and tables as TEXT, never as an image.
-- When the notes contain a definition, quote it (cleaned up) in a "> " quote block.
-- Formulas in LaTeX: $inline$ and $$display$$. Never use \\( \\) or \\[ \\].
+- Put each definition from the notes (cleaned up) in its own "> " quote block, followed by a blank line.
+- Formulas in LaTeX: $inline$ and $$display$$.
 - A tiny diagram that fits in a few characters may be an ASCII diagram in a code block.
 
 FIGURES (only when text cannot do the job)
 - If the answer truly needs a figure that cannot be written (state diagram, circuit, waveform,
   block diagram, graph) OR a formula that is missing/garbled in the NOTES text, put this tag on
-  its own line where the figure belongs:  [[FIGURE: PDF Name | Page N]]
-- Use the exact PDF name and page from the passage header. At most 2 tags.
-- Never add a tag for something you can fully write as text. Never describe a figure you cannot see.
+  its own line where the figure belongs:  [[FIGURE: S1 | Page N]]
+- At most 2 tags. Never describe a figure you cannot see.
 
 STYLE (the student reads on a phone)
 - Start with a 1-2 line direct answer, then short paragraphs or bullets.
@@ -326,15 +391,56 @@ def strip_tags_live(t):
     return PARTIAL_TAG.sub("", FIG_TAG.sub("", t))
 
 
-def match_hit(name, page, hits):
-    name = re.sub(r"\.pdf$", "", name.strip(), flags=re.I).lower()
-    for h in hits:
-        if h["page"] == page and h["pdf"].lower() == name:
-            return h
-    for h in hits:
-        if h["page"] == page and (name in h["pdf"].lower() or h["pdf"].lower() in name):
-            return h
+def match_page(name, page, pages, legend):
+    """Find the retrieved page a citation like 'S2 | Page 12' points to."""
+    name = name.strip()
+    m = re.fullmatch(r"[Ss](\d+)", name)
+    pdf = legend[int(m.group(1)) - 1] if m and 0 < int(m.group(1)) <= len(legend) else None
+    for p in pages:
+        if p["page"] != page:
+            continue
+        if pdf is not None and p["pdf"] == pdf:
+            return p
+        if pdf is None and (name.lower() in p["pdf"].lower() or p["pdf"].lower() in name.lower()):
+            return p
     return None
+
+
+def extract_citations(answer, pages, legend):
+    found, seen = [], set()
+    for name, page in re.findall(r"\[([^\[\]|]+?)\s*\|\s*(?:[Pp]ages?\.?\s*)?(\d+)", answer):
+        p = match_page(name, int(page), pages, legend)
+        if p and (p["pdf"], p["page"]) not in seen:
+            seen.add((p["pdf"], p["page"]))
+            found.append({"sid": p["sid"], "pdf": p["pdf"], "page": p["page"], "path": p["path"]})
+    return found
+
+
+def build_queries(question, prior):
+    """Original question (+ previous one for short follow-ups) and an optional keyword expansion."""
+    q1 = question
+    prev = next((m["content"] for m in reversed(prior) if m["role"] == "user"), "")
+    if prev and len(question.split()) < 7:
+        q1 = prev + " " + question
+    queries = [(q1, 1.0)]
+    if smart_search:
+        try:
+            ctx = f'Previous question: "{prev}"\n' if prev and len(question.split()) < 7 else ""
+            prompt = (
+                f"Subject: {subject}\n{ctx}Student question: \"{question}\"\n\n"
+                "Write ONE line of 8-15 search keywords that would appear in textbook or lecture "
+                "notes answering this. Expand abbreviations, add synonyms and closely related "
+                "technical terms. Output only the keywords separated by spaces."
+            )
+            r = client.models.generate_content(
+                model=MODEL, contents=prompt, config=types.GenerateContentConfig(temperature=0)
+            )
+            kw = (r.text or "").strip().replace("\n", " ")[:300]
+            if kw:
+                queries.append((kw, 0.85))
+        except Exception:
+            pass  # smart search is a bonus, never a blocker
+    return queries
 
 
 def transcribe(audio_bytes):
@@ -369,37 +475,36 @@ def stream_answer(system, contents):
             raise
 
 
-def extract_citations(answer, hits):
-    """Citations the model wrote that really match a retrieved passage."""
-    found, seen = [], set()
-    for name, page in re.findall(r"\[([^\[\]|]+?)\s*\|\s*(?:[Pp]ages?\.?\s*)?(\d+)", answer):
-        hit = match_hit(name, int(page), hits)
-        if hit and (hit["pdf"], hit["page"]) not in seen:
-            seen.add((hit["pdf"], hit["page"]))
-            found.append({"pdf": hit["pdf"], "page": hit["page"], "path": hit["path"]})
-    return found
+def short_name(name, n=34):
+    name = re.sub(r"[_\s]*compressed$", "", name, flags=re.I).strip()
+    return name if len(name) <= n else name[: n - 1].rstrip() + "…"
 
 
 def show_extras(entry):
-    if show_figs and entry.get("figs"):
-        shown = 0
-        terms = tuple(sorted(entry.get("terms", [])))
-        for f in entry["figs"]:
-            if shown >= 3 or not os.path.exists(f["path"]):
+    if show_figs:
+        for f in entry.get("figs", []):
+            if not f.get("box") or not os.path.exists(f["path"]):
                 continue
-            for img in get_figs(f["path"], f["page"], terms):
-                if shown >= 3:
-                    break
-                show_image(img["png"], img["caption"] or f"{f['pdf']} · page {f['page']}")
-                shown += 1
-    if entry.get("cites"):
-        with st.expander("📚 Sources"):
-            for c in entry["cites"]:
-                st.markdown(f"- **{c['pdf']}**, page {c['page']}")
+            png = get_crop(f["path"], f["page"], tuple(f["box"]))
+            if png:
+                show_image(png, f.get("caption") or f"{f['sid']} · page {f['page']}")
+    cites = entry.get("cites") or []
+    if cites:
+        parts = []
+        for sid in dict.fromkeys(c["sid"] for c in cites):
+            pgs = sorted({c["page"] for c in cites if c["sid"] == sid})
+            name = next(c["pdf"] for c in cites if c["sid"] == sid)
+            parts.append(f"**{sid}** {short_name(name)} (p. {', '.join(map(str, pgs))})")
+        st.caption("  ·  ".join(parts))
     if debug and entry.get("debug"):
-        with st.expander("🔬 Retrieved passages"):
+        with st.expander("🔬 How this answer was found"):
+            if entry.get("queries"):
+                st.markdown("**Searched for:** " + " | ".join(entry["queries"]))
+            if entry.get("check"):
+                st.markdown(entry["check"])
             for h in entry["debug"]:
-                st.markdown(f"**{h['pdf']} · p.{h['page']}** · score {h['score']}")
+                tag = " (neighbour page)" if h.get("context") else ""
+                st.markdown(f"**{h['sid']} · p.{h['page']}**{tag} · score {h['score']}")
                 st.caption(h["text"])
 
 
@@ -422,14 +527,17 @@ def run_turn(question):
         st.markdown(question)
 
     with st.chat_message("assistant"):
-        status = st.status(f"🔎 Searching {subject} notes…", expanded=False)
+        status = st.status("🧠 Understanding your question…", expanded=False)
         try:
+            queries = build_queries(question, prior)
             if store.peek(subject) is None:
                 status.update(label=f"📖 Reading {subject} notes (first time only)…")
+            else:
+                status.update(label=f"🔎 Searching {subject} notes…")
             idx = store.get(subject)
-            hits = idx.search(make_query(question, prior), k=6)
-            if not hits:
-                hits = idx.search(make_query(question, prior), k=8, min_score=0.01)
+            pages = idx.search_pages(queries, n_pages=5)
+            if not pages:
+                pages = idx.search_pages(queries, n_pages=6, min_score=0.01)
         except Exception as e:
             status.update(label="❌ Couldn't read the notes", state="error")
             msg = f"Couldn't read the {subject} PDFs ({type(e).__name__})."
@@ -437,10 +545,16 @@ def run_turn(question):
             hist.append({"role": "assistant", "content": msg})
             return
 
-        if hits:
-            n_pdf = len({h["pdf"] for h in hits})
+        legend = []
+        for p in pages:
+            if p["pdf"] not in legend:
+                legend.append(p["pdf"])
+            p["sid"] = f"S{legend.index(p['pdf']) + 1}"
+
+        if pages:
+            n_main = sum(1 for p in pages if not p["context"])
             status.update(
-                label=f"📖 Found {len(hits)} passages in {n_pdf} PDF{'s' if n_pdf > 1 else ''}",
+                label=f"📖 Found {n_main} relevant pages in {len(legend)} PDF{'s' if len(legend) > 1 else ''}",
                 state="complete",
             )
         else:
@@ -449,16 +563,31 @@ def run_turn(question):
                 msg = (
                     f"I couldn't find this in your **{subject}** notes. "
                     "Try different keywords (for example the exact term used in class), "
-                    "or turn on *general knowledge* in Settings."
+                    "or turn on *general knowledge* in ⚙️ Settings."
                 )
                 st.markdown(msg)
                 hist.append({"role": "assistant", "content": msg})
                 save_state()
                 return
 
+        phrase, found = idx.coverage(question, pages)
+        if found is None:
+            check = ""
+        elif found:
+            where = ", ".join(f"{p['sid']} p.{p['page']}" for p in found[:8])
+            check = f'RETRIEVAL CHECK: the phrase "{phrase}" appears on: {where}.'
+        else:
+            check = (
+                f'RETRIEVAL CHECK: the phrase "{phrase}" does NOT appear in any page below, '
+                "so these pages are only related material. Say so honestly."
+            )
+
+        sources_line = "SOURCES: " + "; ".join(f"S{i} = {n}" for i, n in enumerate(legend, 1))
         notes = "\n\n---\n\n".join(
-            f"[{h['pdf']} | Page {h['page']}]\n{h['text']}" for h in hits
-        ) or "(no relevant passages were found)"
+            f"[{p['sid']} | Page {p['page']}]" + (" (adjacent page, for context)" if p["context"] else "")
+            + f"\n{p['text']}"
+            for p in pages
+        ) or "(no relevant pages were found)"
         contents = []
         for m in prior[-8:]:
             role = "user" if m["role"] == "user" else "model"
@@ -466,7 +595,11 @@ def run_turn(question):
         contents.append(
             types.Content(
                 role="user",
-                parts=[types.Part(text=f"NOTES:\n\n{notes}\n\n=====\nQUESTION: {question}")],
+                parts=[
+                    types.Part(
+                        text=f"{sources_line}\n\nNOTES:\n\n{notes}\n\n=====\n{check}\nQUESTION: {question}"
+                    )
+                ],
             )
         )
         system = SYSTEM_STRICT.format(subject=subject) + (SYSTEM_GENERAL_EXTRA if allow_general else "")
@@ -494,33 +627,63 @@ def run_turn(question):
         final = fix_latex(FIG_TAG.sub("", acc)).strip()
         box.markdown(final)
 
-        cites = extract_citations(final, hits)
-        figs, seen = [], set()
-        for name, page in tags:
-            h = match_hit(name, int(page), hits)
-            if h and (h["pdf"], h["page"]) not in seen:
-                seen.add((h["pdf"], h["page"]))
-                figs.append({"pdf": h["pdf"], "page": h["page"], "path": h["path"]})
-        if not figs and DIAGRAM_ASK.search(question):  # student explicitly asked for a diagram
-            figs = [dict(c) for c in cites[:2]]
+        cites = extract_citations(final, pages, legend)
+
+        # Figures: any retrieved page whose figure matches the question is shown automatically
+        terms = tuple(sorted(rag.query_terms(question)))
+        explicit = bool(DIAGRAM_ASK.search(question))
+        cands, seen = [], set()
+
+        def add(p, fallback):
+            key = (p["pdf"], p["page"])
+            if key not in seen:
+                seen.add(key)
+                cands.append((p, fallback))
+
+        for name, pg in tags:
+            p = match_page(name, int(pg), pages, legend)
+            if p:
+                add(p, True)
+        for c in cites:
+            add(c, explicit)
+        for p in pages:
+            if not p["context"]:
+                add(p, explicit)
+
+        figs = []
+        with st.spinner("🖼️ Checking for figures…"):
+            for p, fallback in cands[:6]:
+                if len(figs) >= 3:
+                    break
+                for d in get_fig_descs(p["path"], p["page"], terms, fallback):
+                    figs.append(
+                        {
+                            "sid": p["sid"], "pdf": p["pdf"], "page": p["page"], "path": p["path"],
+                            "box": d["box"], "caption": d["caption"],
+                        }
+                    )
+                    if len(figs) >= 3:
+                        break
+
         entry = {
             "role": "assistant",
             "content": final,
+            "legend": legend,
             "cites": cites,
-            "figs": figs[:2],
-            "terms": sorted(rag.query_terms(question)),
+            "figs": figs,
+            "check": check,
+            "queries": [q for q, _ in queries],
             "debug": [
-                {"pdf": h["pdf"], "page": h["page"], "score": h["score"], "text": h["text"][:300]}
-                for h in hits
+                {
+                    "sid": p["sid"], "page": p["page"], "score": p["score"],
+                    "context": p["context"], "text": p["text"][:140],
+                }
+                for p in pages
             ],
         }
         hist.append(entry)
         save_state()
-        if figs and show_figs:
-            with st.spinner("Cropping the figure…"):
-                show_extras(entry)
-        else:
-            show_extras(entry)
+        show_extras(entry)
 
 
 # --------------------------------------------------------------------------
