@@ -125,38 +125,43 @@ USE_CLOUD = bool(UP_URL and UP_TOKEN)
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(rag.BASE_DIR, "data"))
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 SETTING_KEYS = {"allow_general": False, "show_figs": True, "debug": False, "smart_search": True}
-MAX_SAVED = 40
+MAX_STORED = 3000   # messages kept online per subject (about 1500 questions, many months)
+LOAD_RECENT = 40    # messages shown when the app opens
+LOAD_MORE = 200     # messages added each time "Load older" is tapped
+FILE_KEEP = 200     # file fallback keeps fewer
 K_SETTINGS = "studybuddy:settings"
 
 
 def K_HIST(subject):
-    return f"studybuddy:hist:{subject}"
+    return f"studybuddy:h:{subject}"
 
 
-def _up(cmd):
+def _up_pipeline(cmds):
+    """Send several Redis commands to Upstash in one request."""
     req = urllib.request.Request(
-        UP_URL,
-        data=json.dumps(cmd).encode("utf-8"),
+        UP_URL + "/pipeline",
+        data=json.dumps(cmds).encode("utf-8"),
         headers={"Authorization": f"Bearer {UP_TOKEN}", "Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=6) as r:
+    with urllib.request.urlopen(req, timeout=8) as r:
         body = json.loads(r.read().decode("utf-8"))
-    if isinstance(body, dict) and body.get("error"):
-        raise RuntimeError(body["error"])
-    return body.get("result")
+    out = []
+    for item in body:
+        if isinstance(item, dict) and item.get("error"):
+            raise RuntimeError(item["error"])
+        out.append(item.get("result") if isinstance(item, dict) else item)
+    return out
 
 
 def load_state(subjects):
     """Returns (state_dict, backend) where backend is 'cloud' or 'file'."""
     if USE_CLOUD:
         try:
-            vals = _up(["MGET", K_SETTINGS] + [K_HIST(s) for s in subjects])
-            meta = json.loads(vals[0]) if vals[0] else {}
-            hist = {}
-            for s, v in zip(subjects, vals[1:]):
-                if v:
-                    hist[s] = json.loads(v)
+            cmds = [["GET", K_SETTINGS]] + [["LRANGE", K_HIST(s), -LOAD_RECENT, -1] for s in subjects]
+            res = _up_pipeline(cmds)
+            meta = json.loads(res[0]) if res[0] else {}
+            hist = {s: [json.loads(x) for x in (r or [])] for s, r in zip(subjects, res[1:])}
             return {"hist": hist, "settings": meta.get("settings", {}), "subject": meta.get("subject")}, "cloud"
         except Exception:
             pass
@@ -170,24 +175,29 @@ def load_state(subjects):
     return {}, ("cloud" if USE_CLOUD else "file")
 
 
-def save_state(all_subjects=False):
+def save_state():
+    """Online: only NEW messages are appended (small, fast, nothing is overwritten)."""
     ss_ = st.session_state
     subj = ss_.get("subject")
     settings = {k: bool(ss_.get(k, d)) for k, d in SETTING_KEYS.items()}
-    targets = list(subjects) if all_subjects else ([subj] if subj else [])
     ok = True
     if USE_CLOUD:
         try:
-            _up(["SET", K_SETTINGS, json.dumps({"settings": settings, "subject": subj})])
-            for s in targets:
-                data = ss_["hist"].get(s, [])[-MAX_SAVED:]
-                _up(["SET", K_HIST(s), json.dumps(data, ensure_ascii=False)])
+            cmds = [["SET", K_SETTINGS, json.dumps({"settings": settings, "subject": subj})]]
+            h = ss_["hist"].get(subj, []) if subj else []
+            n = ss_["saved_n"].get(subj, 0) if subj else 0
+            if subj and len(h) > n:
+                cmds.append(["RPUSH", K_HIST(subj)] + [json.dumps(e, ensure_ascii=False) for e in h[n:]])
+                cmds.append(["LTRIM", K_HIST(subj), -MAX_STORED, -1])
+            _up_pipeline(cmds)
+            if subj:
+                ss_["saved_n"][subj] = len(h)
         except Exception:
             ok = False
     if not USE_CLOUD or not ok:
         try:
             data = {
-                "hist": {k: v[-MAX_SAVED:] for k, v in ss_["hist"].items()},
+                "hist": {k: v[-FILE_KEEP:] for k, v in ss_["hist"].items()},
                 "settings": settings,
                 "subject": subj,
             }
@@ -197,8 +207,36 @@ def save_state(all_subjects=False):
                 json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, STATE_FILE)
         except Exception:
-            ok = False if not USE_CLOUD else ok
+            ok = ok and not USE_CLOUD
     ss_["save_ok"] = ok
+
+
+def clear_history(targets):
+    ss_ = st.session_state
+    for s in targets:
+        ss_["hist"][s] = []
+        ss_["saved_n"][s] = 0
+        ss_["no_more"][s] = True
+    if USE_CLOUD:
+        try:
+            _up_pipeline([["DEL", K_HIST(s)] for s in targets])
+        except Exception:
+            ss_["save_ok"] = False
+    save_state()
+
+
+def load_older(subject_):
+    """Fetch the next older messages from the online store; returns how many were added."""
+    ss_ = st.session_state
+    h = ss_["hist"][subject_]
+    have = len(h)
+    res = _up_pipeline([["LRANGE", K_HIST(subject_), -(have + LOAD_MORE), -(have + 1)]])
+    older = [json.loads(x) for x in (res[0] or [])]
+    h[:0] = older
+    ss_["saved_n"][subject_] = ss_["saved_n"].get(subject_, 0) + len(older)
+    if len(older) < LOAD_MORE:
+        ss_["no_more"][subject_] = True
+    return len(older)
 
 
 store = get_store()
@@ -235,6 +273,8 @@ if "loaded" not in ss:
         ss[_k] = bool(_saved.get("settings", {}).get(_k, _d))
     ss["subject"] = _saved.get("subject")
     ss["backend"] = _backend
+    ss["saved_n"] = {k: len(v) for k, v in ss["hist"].items()}
+    ss["no_more"] = {}
     ss["loaded"] = True
 ss.setdefault("rec_n", 0)
 if ss.get("subject") not in subjects:
@@ -288,12 +328,10 @@ with settings_box:
     st.toggle("Use general knowledge if notes don't cover it", key="allow_general", on_change=save_state)
     st.toggle("Show how the answer was found (for checking)", key="debug", on_change=save_state)
     if st.button("🗑️ Clear this chat"):
-        ss["hist"][subject] = []
-        save_state()
+        clear_history([subject])
         st.rerun()
     if st.button("🗑️ Clear all chats"):
-        ss["hist"] = {}
-        save_state(all_subjects=True)
+        clear_history(list(subjects))
         st.rerun()
     peek = store.peek(subject)
     if peek is not None:
@@ -522,7 +560,7 @@ def parse_chat_value(val):
 
 def run_turn(question):
     prior = list(hist)
-    hist.append({"role": "user", "content": question})
+    hist.append({"role": "user", "content": question, "ts": int(time.time())})
     with st.chat_message("user"):
         st.markdown(question)
 
@@ -668,6 +706,7 @@ def run_turn(question):
         entry = {
             "role": "assistant",
             "content": final,
+            "ts": int(time.time()),
             "legend": legend,
             "cites": cites,
             "figs": figs,
@@ -695,6 +734,14 @@ if not hist:
         f"<b>{subject}</b> notes. Type below or tap the 🎤.</div>",
         unsafe_allow_html=True,
     )
+
+if ss.get("backend") == "cloud" and len(hist) >= LOAD_RECENT and not ss["no_more"].get(subject):
+    if st.button("⬆️ Load older messages"):
+        try:
+            if load_older(subject) == 0:
+                st.toast("No older messages")
+        except Exception:
+            st.toast("Couldn't load older messages right now")
 
 for m in hist:
     with st.chat_message(m["role"]):
